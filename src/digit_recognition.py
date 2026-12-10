@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Protocol
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 CANVAS_SIZE = (28, 28)
 DIGIT_SIZE = (20, 20)
@@ -13,6 +13,8 @@ NUMBER_OF_CLASSES = 10
 PIXEL_MAX_VALUE = 255.0
 INK_THRESHOLD = 10
 DEFAULT_MIN_COMPONENT_AREA = 8
+DEFAULT_BACKGROUND_KERNEL_SIZE = 31
+DEFAULT_OPENING_KERNEL_SIZE = 3
 
 
 def canvas_has_drawing(canvas_data: object) -> bool:
@@ -123,6 +125,134 @@ def canvas_to_grayscale(canvas_image: np.ndarray | Image.Image) -> np.ndarray:
         image = Image.alpha_composite(white_background, rgba_image)
 
     return np.asarray(image.convert("L"), dtype=np.uint8)
+
+
+def estimate_background(
+    grayscale: np.ndarray,
+    kernel_size: int = DEFAULT_BACKGROUND_KERNEL_SIZE,
+) -> np.ndarray:
+    """Estimate a smooth grayscale background without changing image size.
+
+    A Gaussian blur is used so broad grey, beige, and illumination gradients
+    are retained while narrow handwriting strokes contribute only minimally
+    to the estimate. The result is float32 in the same 0-to-255 range.
+    """
+    if not isinstance(grayscale, np.ndarray):
+        raise TypeError("Grayscale image must be a NumPy array.")
+    if grayscale.ndim != 2:
+        raise ValueError(
+            f"Expected a two-dimensional grayscale image; got shape {grayscale.shape}."
+        )
+    if not np.issubdtype(grayscale.dtype, np.number):
+        raise TypeError(f"Grayscale pixels must be numeric; got {grayscale.dtype}.")
+    if not np.isfinite(grayscale).all():
+        raise ValueError("Grayscale pixels must be finite numbers.")
+    if np.any(grayscale < 0) or np.any(grayscale > PIXEL_MAX_VALUE):
+        raise ValueError("Grayscale pixel values must be in the range 0 to 255.")
+    if not isinstance(kernel_size, int) or kernel_size < 3 or kernel_size % 2 == 0:
+        raise ValueError("Background kernel size must be an odd integer of at least 3.")
+    if grayscale.shape[0] == 0 or grayscale.shape[1] == 0:
+        raise ValueError("Grayscale image must not be empty.")
+
+    image = Image.fromarray(grayscale.astype(np.uint8), mode="L")
+    # GaussianBlur's radius is continuous; this maps the configurable window
+    # to a broad enough blur while keeping small images safe.
+    radius = max(1.0, kernel_size / 6.0)
+    return np.asarray(image.filter(ImageFilter.GaussianBlur(radius)), dtype=np.float32)
+
+
+def _otsu_threshold(values: np.ndarray) -> float:
+    """Return an Otsu threshold for non-negative 8-bit-like values."""
+    histogram = np.bincount(
+        np.clip(values, 0, 255).astype(np.uint8).ravel(),
+        minlength=256,
+    ).astype(np.float64)
+    total = histogram.sum()
+    if total <= 0:
+        return 0.0
+
+    levels = np.arange(256, dtype=np.float64)
+    cumulative_weight = np.cumsum(histogram)
+    cumulative_sum = np.cumsum(histogram * levels)
+    total_sum = cumulative_sum[-1]
+    denominator = cumulative_weight * (total - cumulative_weight)
+    between_class_variance = np.zeros_like(denominator)
+    valid = denominator > 0
+    between_class_variance[valid] = (
+        (total_sum * cumulative_weight[valid] - cumulative_sum[valid]) ** 2
+        / denominator[valid]
+    )
+    return float(np.argmax(between_class_variance))
+
+
+def _morphological_opening(mask: np.ndarray, kernel_size: int) -> np.ndarray:
+    """Apply binary erosion followed by dilation using a square kernel."""
+    if not isinstance(kernel_size, int) or kernel_size < 3 or kernel_size % 2 == 0:
+        raise ValueError("Opening kernel size must be an odd integer of at least 3.")
+    radius = kernel_size // 2
+    padded = np.pad(mask, radius, mode="constant", constant_values=False)
+    eroded = np.ones_like(mask, dtype=bool)
+    for row_offset in range(kernel_size):
+        for column_offset in range(kernel_size):
+            eroded &= padded[
+                row_offset : row_offset + mask.shape[0],
+                column_offset : column_offset + mask.shape[1],
+            ]
+
+    padded = np.pad(eroded, radius, mode="constant", constant_values=False)
+    opened = np.zeros_like(mask, dtype=bool)
+    for row_offset in range(kernel_size):
+        for column_offset in range(kernel_size):
+            opened |= padded[
+                row_offset : row_offset + mask.shape[0],
+                column_offset : column_offset + mask.shape[1],
+            ]
+    return opened
+
+
+def _restore_substantial_components(
+    original: np.ndarray,
+    opened: np.ndarray,
+    minimum_area: int,
+) -> np.ndarray:
+    """Restore large components erased by opening, protecting thin strokes."""
+    restored = opened.copy()
+    visited = np.zeros_like(original, dtype=bool)
+    height, width = original.shape
+    offsets = (
+        (-1, -1), (-1, 0), (-1, 1),
+        (0, -1), (0, 1),
+        (1, -1), (1, 0), (1, 1),
+    )
+    preserve_area = max(minimum_area * 2, 16)
+
+    for start_row, start_column in zip(*np.nonzero(original)):
+        if visited[start_row, start_column]:
+            continue
+        stack = [(int(start_row), int(start_column))]
+        visited[start_row, start_column] = True
+        pixels: list[tuple[int, int]] = []
+        while stack:
+            row, column = stack.pop()
+            pixels.append((row, column))
+            for row_offset, column_offset in offsets:
+                next_row = row + row_offset
+                next_column = column + column_offset
+                if (
+                    0 <= next_row < height
+                    and 0 <= next_column < width
+                    and original[next_row, next_column]
+                    and not visited[next_row, next_column]
+                ):
+                    visited[next_row, next_column] = True
+                    stack.append((next_row, next_column))
+
+        if len(pixels) >= preserve_area:
+            rows, columns = zip(*pixels)
+            opened_area = int(opened[rows, columns].sum())
+            if opened_area < max(1, len(pixels) // 4):
+                restored[rows, columns] = True
+    return restored
 
 
 def isolate_foreground_components(
@@ -282,6 +412,11 @@ def preprocess_canvas_image(
     canvas_image: np.ndarray | Image.Image,
     isolate_components: bool = False,
     min_component_area: int = DEFAULT_MIN_COMPONENT_AREA,
+    background_normalization: bool = False,
+    adaptive_threshold: bool = False,
+    morphological_opening: bool = False,
+    background_kernel_size: int = DEFAULT_BACKGROUND_KERNEL_SIZE,
+    opening_kernel_size: int = DEFAULT_OPENING_KERNEL_SIZE,
 ) -> np.ndarray | None:
     """Crop and center a canvas digit in a normalized 28x28 model input.
 
@@ -290,6 +425,42 @@ def preprocess_canvas_image(
     """
     grayscale = canvas_to_grayscale(canvas_image)
     ink = 255 - grayscale
+
+    if background_normalization or adaptive_threshold or morphological_opening:
+        background = estimate_background(
+            grayscale,
+            kernel_size=background_kernel_size,
+        )
+        normalized_ink = np.clip(background - grayscale, 0, PIXEL_MAX_VALUE)
+        if adaptive_threshold:
+            # Keep a small contrast floor so Otsu does not turn tiny sensor
+            # variations into foreground when most of the image is uniform.
+            # The upper-quartile cap avoids selecting the narrow edge residual
+            # of a light stroke as the threshold for the stroke interior.
+            positive_residuals = normalized_ink[normalized_ink > 0]
+            otsu_threshold = _otsu_threshold(normalized_ink)
+            if positive_residuals.size:
+                otsu_threshold = min(
+                    otsu_threshold,
+                    float(np.percentile(positive_residuals, 75)),
+                    float(positive_residuals.max()) * 0.75,
+                )
+            threshold = max(float(INK_THRESHOLD), otsu_threshold)
+        else:
+            threshold = float(INK_THRESHOLD)
+        active_pixels = normalized_ink > threshold
+        if morphological_opening:
+            opened_pixels = _morphological_opening(
+                active_pixels,
+                kernel_size=opening_kernel_size,
+            )
+            active_pixels = _restore_substantial_components(
+                active_pixels,
+                opened_pixels,
+                minimum_area=min_component_area,
+            )
+        ink = np.where(active_pixels, normalized_ink, 0).astype(np.float32)
+
     if isolate_components:
         isolated_ink = isolate_foreground_components(
             ink,

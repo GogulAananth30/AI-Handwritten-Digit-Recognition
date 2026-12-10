@@ -19,6 +19,7 @@ from src.digit_recognition import (
 PROJECT_ROOT = Path(__file__).resolve().parent
 MODEL_PATH = PROJECT_ROOT / "models" / "mnist_cnn.keras"
 SUPPORTED_UPLOAD_FORMATS = {"JPEG", "PNG"}
+UPLOAD_PREPROCESSING_OPTIONS = {"isolate_components": True}
 
 
 @st.cache_resource
@@ -29,6 +30,11 @@ def load_trained_model() -> keras.Model:
             f"Trained model not found at {MODEL_PATH}. Complete model training first."
         )
     return keras.models.load_model(MODEL_PATH)
+
+
+def preprocess_uploaded_image(image: Image.Image) -> np.ndarray | None:
+    """Preprocess uploads with the stable Phase 1 pipeline by default."""
+    return preprocess_canvas_image(image, **UPLOAD_PREPROCESSING_OPTIONS)
 
 
 def display_prediction(prediction: dict[str, object] | None) -> None:
@@ -168,10 +174,7 @@ def main() -> None:
                     use_container_width=True,
                 ):
                     try:
-                        model_input = preprocess_canvas_image(
-                            uploaded_image,
-                            isolate_components=True,
-                        )
+                        model_input = preprocess_uploaded_image(uploaded_image)
                     except (TypeError, ValueError, OSError):
                         st.error("The uploaded image could not be processed.")
                     else:

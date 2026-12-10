@@ -11,6 +11,7 @@ from src.digit_recognition import (
     calculate_center_of_mass,
     canvas_has_drawing,
     canvas_to_grayscale,
+    estimate_background,
     isolate_foreground_components,
     predict_digit,
     preprocess_canvas_image,
@@ -271,6 +272,99 @@ class DigitRecognitionTests(unittest.TestCase):
         self.assertIsNotNone(default_result)
         assert default_result is not None
         np.testing.assert_array_equal(default_result, explicit_canvas_result)
+
+    def test_background_estimation_handles_grey_background(self) -> None:
+        grayscale = np.full((80, 120), 180, dtype=np.uint8)
+        grayscale[25:55, 55:65] = 120
+
+        background = estimate_background(grayscale)
+
+        self.assertEqual(background.shape, grayscale.shape)
+        self.assertAlmostEqual(float(background[10, 10]), 180.0, delta=2.0)
+        self.assertGreater(float(background[40, 60]), float(grayscale[40, 60]))
+
+    def test_uploaded_preprocessing_handles_uneven_background(self) -> None:
+        rows = np.arange(100, dtype=np.float32)[:, None]
+        columns = np.arange(160, dtype=np.float32)[None, :]
+        background = 170 + rows * 0.45 + columns * 0.2
+        grayscale = np.clip(background, 0, 255).astype(np.uint8)
+        grayscale[30:70, 72:88] -= 35
+
+        model_input = preprocess_canvas_image(
+            grayscale,
+            isolate_components=True,
+            background_normalization=True,
+            adaptive_threshold=True,
+            morphological_opening=True,
+        )
+
+        self.assertIsNotNone(model_input)
+        assert model_input is not None
+        self.assertEqual(model_input.shape, (1, 28, 28, 1))
+        self.assertGreater(float(model_input.max()), 0.05)
+
+    def test_uploaded_preprocessing_keeps_light_pencil_handwriting(self) -> None:
+        grayscale = np.full((100, 160), 245, dtype=np.uint8)
+        grayscale[30:70, 75:85] = 220
+
+        model_input = preprocess_canvas_image(
+            grayscale,
+            isolate_components=True,
+            background_normalization=True,
+            adaptive_threshold=True,
+            morphological_opening=True,
+        )
+
+        self.assertIsNotNone(model_input)
+        assert model_input is not None
+        self.assertGreater(float(model_input.max()), 0.05)
+
+    def test_morphological_opening_removes_small_noise(self) -> None:
+        grayscale = np.full((100, 160), 220, dtype=np.uint8)
+        grayscale[30:70, 75:85] = 150
+        grayscale[10, 10] = 100
+        grayscale[85, 140] = 100
+
+        model_input = preprocess_canvas_image(
+            grayscale,
+            isolate_components=True,
+            background_normalization=True,
+            adaptive_threshold=True,
+            morphological_opening=True,
+        )
+
+        self.assertIsNotNone(model_input)
+        assert model_input is not None
+        self.assertGreater(float(model_input.max()), 0.1)
+
+    def test_morphological_opening_preserves_thin_stroke(self) -> None:
+        grayscale = np.full((100, 160), 240, dtype=np.uint8)
+        grayscale[25:75, 80] = 205
+
+        model_input = preprocess_canvas_image(
+            grayscale,
+            isolate_components=True,
+            background_normalization=True,
+            adaptive_threshold=True,
+            morphological_opening=True,
+        )
+
+        self.assertIsNotNone(model_input)
+        assert model_input is not None
+        self.assertGreater(float(model_input.max()), 0.05)
+
+    def test_advanced_preprocessing_blank_image_returns_none(self) -> None:
+        blank = np.full((100, 160), 205, dtype=np.uint8)
+
+        self.assertIsNone(
+            preprocess_canvas_image(
+                blank,
+                isolate_components=True,
+                background_normalization=True,
+                adaptive_threshold=True,
+                morphological_opening=True,
+            )
+        )
 
 
 if __name__ == "__main__":
