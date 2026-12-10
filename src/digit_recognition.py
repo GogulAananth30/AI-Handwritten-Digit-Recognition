@@ -28,6 +28,70 @@ class DigitClassifier(Protocol):
     def predict(self, images: np.ndarray, verbose: int = 0) -> np.ndarray: ...
 
 
+def calculate_center_of_mass(
+    image: np.ndarray,
+) -> tuple[float, float] | None:
+    """Return the intensity-weighted ``(row, column)`` center of an image.
+
+    ``None`` is returned for an image with no positive mass. Inputs must be a
+    finite, non-negative, two-dimensional numeric array.
+    """
+    if not isinstance(image, np.ndarray):
+        raise TypeError("Image must be a NumPy array.")
+    if image.ndim != 2:
+        raise ValueError(f"Expected a two-dimensional image; got shape {image.shape}.")
+    if not np.issubdtype(image.dtype, np.number):
+        raise TypeError(f"Image pixels must be numeric; got {image.dtype}.")
+    if not np.isfinite(image).all():
+        raise ValueError("Image pixels must be finite numbers.")
+    if np.any(image < 0):
+        raise ValueError("Image pixels must be non-negative.")
+
+    mass = float(image.sum(dtype=np.float64))
+    if mass <= 0:
+        return None
+
+    rows, columns = np.indices(image.shape, dtype=np.float64)
+    return (
+        float(np.sum(rows * image, dtype=np.float64) / mass),
+        float(np.sum(columns * image, dtype=np.float64) / mass),
+    )
+
+
+def _translate_without_clipping(image: np.ndarray, shift: tuple[int, int]) -> np.ndarray:
+    """Translate an image within its canvas, discarding no source pixels."""
+    if image.ndim != 2:
+        raise ValueError(f"Expected a two-dimensional image; got shape {image.shape}.")
+
+    active_pixels = image > 0
+    if not np.any(active_pixels):
+        return image.copy()
+
+    rows, columns = np.nonzero(active_pixels)
+    row_shift, column_shift = shift
+    row_shift = int(
+        np.clip(row_shift, -int(rows.min()), image.shape[0] - 1 - int(rows.max()))
+    )
+    column_shift = int(
+        np.clip(
+            column_shift,
+            -int(columns.min()),
+            image.shape[1] - 1 - int(columns.max()),
+        )
+    )
+
+    translated = np.zeros_like(image)
+    source_row_start = max(0, -row_shift)
+    source_row_end = min(image.shape[0], image.shape[0] - row_shift)
+    source_column_start = max(0, -column_shift)
+    source_column_end = min(image.shape[1], image.shape[1] - column_shift)
+    translated[
+        source_row_start + row_shift : source_row_end + row_shift,
+        source_column_start + column_shift : source_column_end + column_shift,
+    ] = image[source_row_start:source_row_end, source_column_start:source_column_end]
+    return translated
+
+
 def canvas_to_grayscale(canvas_image: np.ndarray | Image.Image) -> np.ndarray:
     """Convert canvas pixels to an 8-bit grayscale image on a white background."""
     if isinstance(canvas_image, Image.Image):
@@ -95,7 +159,17 @@ def preprocess_canvas_image(
     )
     padded.paste(resized, offset)
 
-    normalized = np.asarray(padded, dtype=np.float32) / PIXEL_MAX_VALUE
+    padded_array = np.asarray(padded, dtype=np.float32)
+    center_of_mass = calculate_center_of_mass(padded_array)
+    if center_of_mass is not None:
+        target_center = (CANVAS_SIZE[0] - 1) / 2, (CANVAS_SIZE[1] - 1) / 2
+        shift = tuple(
+            int(round(target - actual))
+            for target, actual in zip(target_center, center_of_mass)
+        )
+        padded_array = _translate_without_clipping(padded_array, shift)
+
+    normalized = padded_array / PIXEL_MAX_VALUE
     return normalized[np.newaxis, ..., np.newaxis]
 
 

@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image
 
 from src.digit_recognition import (
+    calculate_center_of_mass,
     canvas_has_drawing,
     canvas_to_grayscale,
     predict_digit,
@@ -37,6 +38,29 @@ def make_canvas(
 
 
 class DigitRecognitionTests(unittest.TestCase):
+    def test_center_of_mass_uses_pixel_intensities(self) -> None:
+        image = np.zeros((3, 3), dtype=np.float32)
+        image[0, 0] = 1
+        image[2, 2] = 3
+
+        center = calculate_center_of_mass(image)
+
+        self.assertIsNotNone(center)
+        assert center is not None
+        self.assertAlmostEqual(center[0], 1.5)
+        self.assertAlmostEqual(center[1], 1.5)
+
+    def test_center_of_mass_returns_none_for_zero_mass(self) -> None:
+        self.assertIsNone(calculate_center_of_mass(np.zeros((4, 4), dtype=np.float32)))
+
+    def test_center_of_mass_rejects_unusual_inputs(self) -> None:
+        with self.assertRaisesRegex(ValueError, "two-dimensional"):
+            calculate_center_of_mass(np.zeros((2, 2, 1), dtype=np.float32))
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            calculate_center_of_mass(np.array([[1.0, -1.0]], dtype=np.float32))
+        with self.assertRaisesRegex(ValueError, "finite"):
+            calculate_center_of_mass(np.array([[np.inf]], dtype=np.float32))
+
     def test_canvas_color_data_is_converted_to_grayscale(self) -> None:
         canvas = np.full((2, 2, 4), 255, dtype=np.uint8)
         canvas[0, 0] = [255, 0, 0, 255]
@@ -81,6 +105,34 @@ class DigitRecognitionTests(unittest.TestCase):
         self.assertAlmostEqual(resized_width / resized_height, 30 / 80, delta=0.1)
         self.assertLessEqual(resized_width, 20)
         self.assertLessEqual(resized_height, 20)
+
+    def test_center_of_mass_alignment_handles_all_canvas_edges(self) -> None:
+        for left, top in ((2, 40), (138, 40), (70, 2), (70, 78)):
+            canvas = make_canvas(
+                digit_bounds=(left, top, left + 20, top + 20),
+            )
+            # Remove the lower-right corner so the intensity center differs
+            # from the geometric center of the bounding box.
+            canvas[top + 10 : top + 20, left + 10 : left + 20, :3] = 255
+
+            model_input = preprocess_canvas_image(canvas)
+
+            self.assertIsNotNone(model_input)
+            assert model_input is not None
+            self.assertEqual(model_input.shape, (1, 28, 28, 1))
+            self.assertEqual(model_input.dtype, np.float32)
+            self.assertGreaterEqual(float(model_input.min()), 0.0)
+            self.assertLessEqual(float(model_input.max()), 1.0)
+            center = calculate_center_of_mass(model_input[0, :, :, 0])
+            self.assertIsNotNone(center)
+            assert center is not None
+            self.assertAlmostEqual(center[0], 13.5, delta=1.0)
+            self.assertAlmostEqual(center[1], 13.5, delta=1.0)
+
+    def test_zero_mass_canvas_returns_no_model_input(self) -> None:
+        empty_canvas = np.full((20, 20), 255, dtype=np.uint8)
+
+        self.assertIsNone(preprocess_canvas_image(empty_canvas))
 
     def test_prediction_returns_digit_and_probabilities(self) -> None:
         probabilities = np.array(
