@@ -12,6 +12,7 @@ DIGIT_SIZE = (20, 20)
 NUMBER_OF_CLASSES = 10
 PIXEL_MAX_VALUE = 255.0
 INK_THRESHOLD = 10
+DEFAULT_MIN_COMPONENT_AREA = 8
 
 
 def canvas_has_drawing(canvas_data: object) -> bool:
@@ -124,8 +125,163 @@ def canvas_to_grayscale(canvas_image: np.ndarray | Image.Image) -> np.ndarray:
     return np.asarray(image.convert("L"), dtype=np.uint8)
 
 
+def isolate_foreground_components(
+    ink: np.ndarray,
+    min_component_area: int = DEFAULT_MIN_COMPONENT_AREA,
+) -> np.ndarray | None:
+    """Keep the likely digit component and nearby disconnected strokes.
+
+    Components use 8-connectivity. Small components are treated as noise. The
+    main component is selected using area, a mild image-position preference,
+    and a compactness score. Components close to it are retained because a
+    handwritten digit can contain disconnected strokes. If the best
+    component is not clearly preferable to a similarly sized distant one, the
+    original foreground is returned as a conservative fallback.
+    """
+    if not isinstance(ink, np.ndarray):
+        raise TypeError("Ink must be a NumPy array.")
+    if ink.ndim != 2:
+        raise ValueError(f"Expected a two-dimensional ink image; got shape {ink.shape}.")
+    if not np.issubdtype(ink.dtype, np.number):
+        raise TypeError(f"Ink pixels must be numeric; got {ink.dtype}.")
+    if not np.isfinite(ink).all():
+        raise ValueError("Ink pixels must be finite numbers.")
+    if np.any(ink < 0):
+        raise ValueError("Ink pixels must be non-negative.")
+    if not isinstance(min_component_area, int) or min_component_area < 1:
+        raise ValueError("Minimum component area must be a positive integer.")
+
+    foreground = ink > INK_THRESHOLD
+    if not np.any(foreground):
+        return None
+
+    height, width = foreground.shape
+    visited = np.zeros_like(foreground, dtype=bool)
+    components: list[dict[str, object]] = []
+    neighbor_offsets = (
+        (-1, -1), (-1, 0), (-1, 1),
+        (0, -1),           (0, 1),
+        (1, -1),  (1, 0),  (1, 1),
+    )
+
+    for start_row, start_column in zip(*np.nonzero(foreground)):
+        if visited[start_row, start_column]:
+            continue
+
+        stack = [(int(start_row), int(start_column))]
+        visited[start_row, start_column] = True
+        pixels: list[tuple[int, int]] = []
+        while stack:
+            row, column = stack.pop()
+            pixels.append((row, column))
+            for row_offset, column_offset in neighbor_offsets:
+                next_row = row + row_offset
+                next_column = column + column_offset
+                if (
+                    0 <= next_row < height
+                    and 0 <= next_column < width
+                    and foreground[next_row, next_column]
+                    and not visited[next_row, next_column]
+                ):
+                    visited[next_row, next_column] = True
+                    stack.append((next_row, next_column))
+
+        area = len(pixels)
+        if area < min_component_area:
+            continue
+        rows = np.asarray([pixel[0] for pixel in pixels], dtype=np.float32)
+        columns = np.asarray([pixel[1] for pixel in pixels], dtype=np.float32)
+        top, bottom = int(rows.min()), int(rows.max()) + 1
+        left, right = int(columns.min()), int(columns.max()) + 1
+        component_width = right - left
+        component_height = bottom - top
+        bbox_area = component_width * component_height
+        components.append(
+            {
+                "pixels": pixels,
+                "area": area,
+                "top": top,
+                "bottom": bottom,
+                "left": left,
+                "right": right,
+                "center_row": float(rows.mean()),
+                "center_column": float(columns.mean()),
+                "fill": area / bbox_area,
+            }
+        )
+
+    if not components:
+        return None
+
+    image_center_row = (height - 1) / 2
+    image_center_column = (width - 1) / 2
+    image_diagonal = max(1.0, float(np.hypot(height, width)))
+    for component in components:
+        center_distance = float(
+            np.hypot(
+                float(component["center_row"]) - image_center_row,
+                float(component["center_column"]) - image_center_column,
+            )
+        )
+        position_score = max(0.0, 1.0 - center_distance / image_diagonal)
+        fill_score = min(1.0, float(component["fill"]) * 2.0)
+        component["score"] = (
+            np.sqrt(float(component["area"]))
+            * (0.9 + 0.1 * position_score)
+            * (0.9 + 0.1 * fill_score)
+        )
+
+    components.sort(key=lambda component: float(component["score"]), reverse=True)
+    main_component = components[0]
+
+    # If similarly strong components are far apart, retaining all foreground
+    # is safer than guessing which one is the digit.
+    if len(components) > 1:
+        second_component = components[1]
+        score_ratio = float(main_component["score"]) / float(second_component["score"])
+        main_gap = _component_gap(main_component, second_component)
+        main_span = max(
+            int(main_component["right"]) - int(main_component["left"]),
+            int(main_component["bottom"]) - int(main_component["top"]),
+        )
+        if score_ratio < 1.05 and main_gap > max(3, round(main_span * 0.2)):
+            return ink.copy()
+
+    main_span = max(
+        int(main_component["right"]) - int(main_component["left"]),
+        int(main_component["bottom"]) - int(main_component["top"]),
+    )
+    nearby_gap = max(3, round(main_span * 0.2))
+    selected_pixels = list(main_component["pixels"])
+    for component in components[1:]:
+        if _component_gap(main_component, component) <= nearby_gap:
+            selected_pixels.extend(component["pixels"])
+
+    selected = np.zeros_like(foreground, dtype=bool)
+    selected_rows, selected_columns = zip(*selected_pixels)
+    selected[selected_rows, selected_columns] = True
+    return np.where(selected, ink, 0)
+
+
+def _component_gap(first: dict[str, object], second: dict[str, object]) -> int:
+    """Return the Chebyshev gap between two component bounding boxes."""
+    row_gap = max(
+        int(first["top"]) - int(second["bottom"]),
+        int(second["top"]) - int(first["bottom"]),
+        0,
+    )
+    column_gap = max(
+        int(first["left"]) - int(second["right"]),
+        int(second["left"]) - int(first["right"]),
+        0,
+    )
+    return max(row_gap, column_gap)
+
+
 def preprocess_canvas_image(
     canvas_image: np.ndarray | Image.Image,
+    isolate_components: bool = False,
+    min_component_area: int = DEFAULT_MIN_COMPONENT_AREA,
 ) -> np.ndarray | None:
     """Crop and center a canvas digit in a normalized 28x28 model input.
 
@@ -134,6 +290,15 @@ def preprocess_canvas_image(
     """
     grayscale = canvas_to_grayscale(canvas_image)
     ink = 255 - grayscale
+    if isolate_components:
+        isolated_ink = isolate_foreground_components(
+            ink,
+            min_component_area=min_component_area,
+        )
+        if isolated_ink is None:
+            return None
+        ink = isolated_ink
+
     active_pixels = ink > INK_THRESHOLD
     if not np.any(active_pixels):
         return None

@@ -11,6 +11,7 @@ from src.digit_recognition import (
     calculate_center_of_mass,
     canvas_has_drawing,
     canvas_to_grayscale,
+    isolate_foreground_components,
     predict_digit,
     preprocess_canvas_image,
 )
@@ -163,6 +164,113 @@ class DigitRecognitionTests(unittest.TestCase):
         self.assertIsNotNone(model_input)
         assert model_input is not None
         self.assertEqual(model_input.shape, (1, 28, 28, 1))
+
+    def test_pillow_grayscale_image_input_is_supported(self) -> None:
+        canvas = np.full((100, 160), 255, dtype=np.uint8)
+        canvas[25:75, 70:90] = 0
+
+        model_input = preprocess_canvas_image(Image.fromarray(canvas, mode="L"))
+
+        self.assertIsNotNone(model_input)
+        assert model_input is not None
+        self.assertEqual(model_input.shape, (1, 28, 28, 1))
+
+    def test_pillow_rgb_image_input_is_supported(self) -> None:
+        canvas = make_canvas()[:, :, :3]
+
+        model_input = preprocess_canvas_image(Image.fromarray(canvas, mode="RGB"))
+
+        self.assertIsNotNone(model_input)
+        assert model_input is not None
+        self.assertEqual(model_input.shape, (1, 28, 28, 1))
+
+    def test_blank_pillow_image_returns_no_model_input(self) -> None:
+        blank_image = Image.new("RGB", (160, 100), "white")
+
+        self.assertIsNone(preprocess_canvas_image(blank_image))
+
+    def test_fully_transparent_png_is_treated_as_blank(self) -> None:
+        transparent_image = Image.new("RGBA", (160, 100), (0, 0, 0, 0))
+
+        self.assertIsNone(preprocess_canvas_image(transparent_image))
+
+    def test_component_isolation_removes_distant_watermark(self) -> None:
+        ink = np.zeros((100, 160), dtype=np.float32)
+        ink[30:70, 70:90] = 255
+        ink[5:15, 5:35] = 255
+
+        isolated = isolate_foreground_components(ink)
+
+        self.assertIsNotNone(isolated)
+        assert isolated is not None
+        self.assertEqual(float(isolated[10, 10]), 0.0)
+        self.assertEqual(float(isolated[40, 80]), 255.0)
+
+    def test_component_isolation_removes_small_noise_pixels(self) -> None:
+        ink = np.zeros((100, 160), dtype=np.float32)
+        ink[30:70, 70:90] = 255
+        ink[5, 5] = 255
+        ink[90, 150] = 255
+
+        isolated = isolate_foreground_components(ink, min_component_area=4)
+
+        self.assertIsNotNone(isolated)
+        assert isolated is not None
+        self.assertEqual(float(isolated[5, 5]), 0.0)
+        self.assertEqual(float(isolated[90, 150]), 0.0)
+
+    def test_component_isolation_preserves_nearby_disconnected_stroke(self) -> None:
+        ink = np.zeros((100, 160), dtype=np.float32)
+        ink[30:60, 70:90] = 255
+        ink[62:75, 70:90] = 255
+
+        isolated = isolate_foreground_components(ink)
+
+        self.assertIsNotNone(isolated)
+        assert isolated is not None
+        self.assertEqual(float(isolated[40, 80]), 255.0)
+        self.assertEqual(float(isolated[68, 80]), 255.0)
+
+    def test_component_isolation_preserves_digit_near_image_edge(self) -> None:
+        ink = np.zeros((100, 160), dtype=np.float32)
+        ink[2:35, 1:20] = 255
+        ink[80:90, 130:145] = 255
+
+        isolated = isolate_foreground_components(ink)
+
+        self.assertIsNotNone(isolated)
+        assert isolated is not None
+        self.assertEqual(float(isolated[10, 10]), 255.0)
+        self.assertEqual(float(isolated[85, 135]), 0.0)
+
+    def test_component_isolation_returns_none_for_only_tiny_components(self) -> None:
+        ink = np.zeros((30, 30), dtype=np.float32)
+        ink[2, 2] = 255
+        ink[20, 20] = 255
+
+        self.assertIsNone(isolate_foreground_components(ink, min_component_area=4))
+
+    def test_isolated_preprocessing_preserves_output_contract(self) -> None:
+        canvas = make_canvas()
+
+        model_input = preprocess_canvas_image(canvas, isolate_components=True)
+
+        self.assertIsNotNone(model_input)
+        assert model_input is not None
+        self.assertEqual(model_input.shape, (1, 28, 28, 1))
+        self.assertEqual(model_input.dtype, np.float32)
+        self.assertGreaterEqual(float(model_input.min()), 0.0)
+        self.assertLessEqual(float(model_input.max()), 1.0)
+
+    def test_default_canvas_preprocessing_remains_unchanged(self) -> None:
+        canvas = make_canvas()
+
+        default_result = preprocess_canvas_image(canvas)
+        explicit_canvas_result = preprocess_canvas_image(canvas, isolate_components=False)
+
+        self.assertIsNotNone(default_result)
+        assert default_result is not None
+        np.testing.assert_array_equal(default_result, explicit_canvas_result)
 
 
 if __name__ == "__main__":
