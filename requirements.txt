@@ -1,0 +1,7 @@
+tensorflow
+numpy
+matplotlib
+pillow
+streamlit
+scikit-learn
+streamlit-drawable-canvas==0.9.3
